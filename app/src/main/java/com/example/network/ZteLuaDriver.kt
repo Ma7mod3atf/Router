@@ -1,21 +1,42 @@
 package com.example.network
 
-import com.example.domain.model.DeviceInfo
+import com.example.domain.model.ConnectedDevice
 import com.example.domain.model.RouterCredentials
 import com.example.domain.model.RouterDashboardData
 import com.example.domain.model.RouterProtocol
 import com.example.domain.model.WifiBandConfig
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.util.regex.Pattern
 
 /**
- * Primary driver for ZTE ZXHN H188A (including V2.0.1EG1T14_TE from WE Telecom Egypt),
- * H168N V3.5, H288A, H196A, H1600, and F670L/F680.
+ * Hardened native driver for ZTE ZXHN H188A (including WE Telecom Egypt V2.0.1EG1T14_TE / V6.x),
+ * H168N V3.1/V3.5, H288A, H196A, H1600, and F670L/F680.
+ *
+ * Key fixes over naive ZTE clients:
+ * 1. Never bails early when "ZTE" text is absent from a redirected WE purple landing page.
+ * 2. Always sends Origin + Referer + X-Requested-With headers (required by ZTE Lua HTTPD CSRF check).
+ * 3. Probes all known token endpoints (login_token, logintoken_lua.lua, loginView, login.lua).
+ * 4. Inspects hidden HTML inputs (Frm_Logintoken, Frm_Loginchecktoken, _sessionTOKEN) and JS hints
+ *    to select the exact field names (Username/Password vs Frm_Username/Frm_Password) and hash mode
+ *    (SHA256(pass+tok), SHA256(SHA256(pass)+tok), MD5(pass+tok), or plaintext) without wasting tries.
+ * 5. Verifies real session success by probing protected status pages (devinfo / dsl), not fragile text guesses.
  */
 class ZteLuaDriver : RouterDriver {
     override val protocol: RouterProtocol = RouterProtocol.ZTE_LUA_V2
+
+    private data class LoginPageContext(
+        val html: String,
+        val loginToken: String,
+        val checkToken: String,
+        val sessionToken: String,
+        val usesFrmFields: Boolean,
+        val hintedDoubleSha256: Boolean,
+        val hintedPlain: Boolean,
+        val hintedMd5: Boolean
+    )
 
     override fun loginAndFetch(
         client: OkHttpClient,
@@ -25,83 +46,231 @@ class ZteLuaDriver : RouterDriver {
         onLog: (step: String, detail: String, isError: Boolean) -> Unit
     ): RouterOpResult<RouterDashboardData> {
         val host = baseUrl.toHttpUrlOrNull()?.host ?: credentials.host
-        // ZTE Lua web UI checks _TESTCOOKIESUPPORT=1 before granting a login session
         cookieJar.setCookie(host, "_TESTCOOKIESUPPORT", "1")
 
-        onLog("ZTE-LUA", "فحص صفحة الدخول على $baseUrl ...", false)
-        val landingBody = safeGet(client, "$baseUrl/") ?: safeGet(client, "$baseUrl/common_page/login.lua")
-            ?: return RouterOpResult.Failure("تعذر الوصول لصفحة الدخول في راوتر ZTE")
+        onLog("ZTE-LUA", "فحص صفحة الدخول ورؤوس الجلسة على $baseUrl ...", false)
+        val landing = safeGet(client, "$baseUrl/", baseUrl) ?: ""
+        val loginView = safeGet(client, "$baseUrl/?_type=loginView&_tag=login_entry", baseUrl) ?: ""
+        val commonLogin = if (landing.length < 1500 && loginView.length < 1500) {
+            safeGet(client, "$baseUrl/common_page/login.lua", baseUrl) ?: ""
+        } else ""
 
-        // Check if firmware looks like ZTE Lua or exposes logintoken_lua.lua
-        val tokenEndpointBody = safeGet(
-            client,
-            "$baseUrl/function_module/login_module/login_page/logintoken_lua.lua?_=${System.currentTimeMillis()}"
+        val combinedHtml = listOf(landing, loginView, commonLogin).firstOrNull {
+            it.contains("password", true) || it.contains("login", true) || it.contains("token", true)
+        } ?: (landing + "\n" + loginView + "\n" + commonLogin)
+
+        // Probe ALL known ZTE dynamic token endpoints
+        val tokenUrls = listOf(
+            "/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}",
+            "/function_module/login_module/login_page/logintoken_lua.lua?_=${System.currentTimeMillis()}",
+            "/common_page/login_token_lua.lua?_=${System.currentTimeMillis()}"
         )
-        val loginToken = tokenEndpointBody?.let { RouterHtmlParsers.extractZteLoginToken(it) }
-            ?: RouterHtmlParsers.extractZteLoginToken(landingBody)
-            ?: ""
-
-        if (tokenEndpointBody != null && loginToken.isNotBlank()) {
-            onLog("ZTE-LUA", "تم استخراج رمز التشفير (LoginToken) بنجاح (${loginToken.take(6)}...)", false)
-        } else if (landingBody.contains("Frm_Logintoken", true) || landingBody.contains("login_entry", true)) {
-            onLog("ZTE-LUA", "تم رصد نموذج دخول ZTE (${if (loginToken.isBlank()) "بدون رمز ديناميكي" else "مع Frm_Logintoken"})", false)
-        } else if (!landingBody.contains("ZTE", true) && !landingBody.contains("H188A", true) && !landingBody.contains("H168N", true)) {
-            return RouterOpResult.Failure("واجهة الراوتر لا تطابق نمط ZTE Lua/XML")
+        var dynamicToken = ""
+        for (tu in tokenUrls) {
+            val resp = safeGet(client, "$baseUrl$tu", baseUrl, isAjax = true) ?: continue
+            val extracted = RouterHtmlParsers.extractZteLoginToken(resp)
+                ?: resp.trim().takeIf { it.matches(Regex("[A-Za-z0-9]{4,32}")) }
+            if (!extracted.isNullOrBlank()) {
+                dynamicToken = extracted
+                onLog("ZTE-LUA", "تم جلب LoginToken من $tu (${extracted.take(6)}...)", false)
+                break
+            }
         }
 
-        val authSuccess = attemptZteLogin(client, baseUrl, credentials.username, credentials.password, loginToken, onLog)
-        if (!authSuccess.first) {
-            return RouterOpResult.Failure(authSuccess.second, authRejected = authSuccess.third)
+        val ctx = LoginPageContext(
+            html = combinedHtml,
+            loginToken = dynamicToken.ifBlank { RouterHtmlParsers.extractZteLoginToken(combinedHtml).orEmpty() },
+            checkToken = extractHiddenInput(combinedHtml, "Frm_Loginchecktoken"),
+            sessionToken = RouterHtmlParsers.extractZteSessionToken(combinedHtml).orEmpty(),
+            usesFrmFields = combinedHtml.contains("Frm_Username", true) || combinedHtml.contains("Frm_Password", true),
+            hintedDoubleSha256 = combinedHtml.contains("SHA256(SHA256", true) ||
+                combinedHtml.contains("sha256(sha256", true) ||
+                combinedHtml.contains("stored_hash", true) ||
+                combinedHtml.contains("cryptPass", true),
+            hintedPlain = !combinedHtml.contains("sha256", true) && !combinedHtml.contains("md5", true) && combinedHtml.contains("Frm_Logintoken", true),
+            hintedMd5 = combinedHtml.contains("hex_md5", true) || combinedHtml.contains("md5(", true)
+        )
+
+        onLog(
+            "ZTE-LUA",
+            "تحليل النموذج: token=${ctx.loginToken.ifBlank { "none" }} check=${ctx.checkToken.ifBlank { "none" }} frm=${ctx.usesFrmFields}",
+            false
+        )
+
+        val authResult = performSmartLogin(client, baseUrl, credentials, ctx, onLog)
+        if (!authResult.first) {
+            return RouterOpResult.Failure(authResult.second, authRejected = authResult.third)
         }
 
-        onLog("ZTE-LUA", "تم تسجيل الدخول! جاري قراءة بيانات الجهاز والخط والأجهزة...", false)
+        onLog("ZTE-LUA", "نجحت المصادقة! جاري قراءة بيانات الجهاز والخط والأجهزة المتصلة...", false)
+        return fetchDashboardData(client, baseUrl, host, onLog)
+    }
+
+    private fun performSmartLogin(
+        client: OkHttpClient,
+        baseUrl: String,
+        credentials: RouterCredentials,
+        ctx: LoginPageContext,
+        onLog: (String, String, Boolean) -> Unit
+    ): Triple<Boolean, String, Boolean> {
+        val pass = credentials.password
+        val user = credentials.username.ifBlank { "admin" }
+        val tok = ctx.loginToken
+
+        val encodings = buildPasswordEncodingOrder(pass, tok, ctx)
+        val fieldPairs = if (ctx.usesFrmFields) {
+            listOf(
+                ("Frm_Username" to "Frm_Password"),
+                ("Username" to "Password")
+            )
+        } else {
+            listOf(
+                ("Username" to "Password"),
+                ("Frm_Username" to "Frm_Password")
+            )
+        }
+
+        val endpoints = listOf(
+            "/?_type=loginData&_tag=login_entry",
+            "/",
+            "/common_page/login.lua",
+            "/login.gch"
+        )
+
+        // Try the most likely endpoint + field pair + hash mode cleanly
+        // Stop immediately on active lockout to avoid locking the router
+        var triedCount = 0
+        for (ep in endpoints) {
+            var skipEndpoint = false
+            for ((uKey, pKey) in fieldPairs) {
+                if (skipEndpoint) break
+                for ((hashName, encodedPass) in encodings) {
+                    if (skipEndpoint) break
+                    // Keep total active login POST attempts conservative when talking to real routers
+                    if (triedCount >= 6) break
+                    triedCount++
+
+                    // Refresh token for XML login_entry on retries if router regenerates one-time tokens
+                    val activeToken = if (triedCount > 1 && ep.contains("loginData")) {
+                        safeGet(client, "$baseUrl/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}", baseUrl, isAjax = true)
+                            ?.let { RouterHtmlParsers.extractZteLoginToken(it) }
+                            ?: tok
+                    } else tok
+
+                    val passToSend = if (activeToken != tok && activeToken.isNotBlank()) {
+                        recomputeHash(hashName, pass, activeToken)
+                    } else encodedPass
+
+                    val formBuilder = FormBody.Builder()
+                        .add("action", "login")
+                        .add(uKey, user)
+                        .add(pKey, passToSend)
+
+                    if (activeToken.isNotBlank()) formBuilder.add("Frm_Logintoken", activeToken)
+                    if (ctx.checkToken.isNotBlank()) formBuilder.add("Frm_Loginchecktoken", ctx.checkToken)
+                    if (ctx.sessionToken.isNotBlank()) formBuilder.add("_sessionTOKEN", ctx.sessionToken)
+                    if (uKey == "Frm_Username") formBuilder.add("frashnum", "")
+
+                    val isAjax = ep.contains("loginData")
+                    val postRes = safePostWithCode(client, "$baseUrl$ep", baseUrl, formBuilder.build(), isAjax)
+                    if (postRes == null) {
+                        onLog("ZTE-LUA", "لا رد من $ep ($uKey/$hashName)", false)
+                        skipEndpoint = true
+                        break
+                    }
+
+                    val (code, respText) = postRes
+                    if (code == 404 || code == 405 || code == 501) {
+                        onLog("ZTE-LUA", "$ep غير مدعوم (HTTP $code) — تخطي", false)
+                        skipEndpoint = true
+                        break
+                    }
+
+                    val snippet = respText.replace(Regex("\\s+"), " ").take(120)
+                    onLog("ZTE-LUA", "$ep [$uKey/$hashName] HTTP $code → $snippet", false)
+
+                    if (isLockedOutResponse(respText)) {
+                        return Triple(false, "تم قفل الدخول مؤقتاً من الراوتر. انتظر دقيقة ثم أعد المحاولة.", true)
+                    }
+
+                    // Check explicit success markers or confirm via protected status page
+                    val looksAuthenticated = isAuthSuccessResponse(respText) ||
+                        verifySessionWithProtectedPage(client, baseUrl)
+
+                    if (looksAuthenticated) {
+                        return Triple(true, "OK", false)
+                    }
+
+                    // Stop only if router explicitly reports 1 attempt left or lockout imminent
+                    val remaining = extractRemainingAttempts(respText)
+                    if (remaining != null && remaining <= 1) {
+                        return Triple(false, "تبقى محاولة واحدة فقط قبل قفل الراوتر مؤقتاً — راجع كلمة المرور خلف الجهاز.", true)
+                    }
+
+                    // If root endpoint returned HTML without login tokens or login form, skip extra encodings on it
+                    if (!isAjax && !respText.contains("Frm_Logintoken", true) && !respText.contains("login", true)) {
+                        skipEndpoint = true
+                        break
+                    }
+                }
+            }
+        }
+
+        return Triple(false, "لم يتم تأكيد جلسة ZTE عبر HTTP المباشر — جاري التبديل تلقائياً لمحرك الدخول الصامت...", false)
+    }
+
+    private fun fetchDashboardData(
+        client: OkHttpClient,
+        baseUrl: String,
+        host: String,
+        onLog: (String, String, Boolean) -> Unit
+    ): RouterOpResult<RouterDashboardData> {
         val mergedDeviceMap = linkedMapOf<String, String>()
         val mergedDslMap = linkedMapOf<String, String>()
-        val devices = mutableListOf<com.example.domain.model.ConnectedDevice>()
-        var sessionToken: String? = null
+        val devices = mutableListOf<ConnectedDevice>()
 
         val statusEndpoints = listOf(
             "/?_type=menuView&_tag=statusMgr&Menu3Location=0",
             "/?_type=menuData&_tag=devinfo_status_lua.lua",
             "/?_type=menuData&_tag=status_dev_info_lua.lua",
+            "/?_type=menuData&_tag=home_t.lua",
             "/common_page/devinfo_t.lua",
             "/common_page/status_devinfo_t.lua",
             "/getpage.lua?pid=1005&nextpage=status_devinfo_t.lua",
+            "/getpage.lua?pid=1002&nextpage=status_dev_info_t.gch",
             "/?_type=menuData&_tag=dsl_interface_lua.lua",
             "/?_type=menuData&_tag=dsl_status_lua.lua",
+            "/?_type=menuData&_tag=dsl_info_lua.lua",
             "/common_page/status_dsl_t.lua",
-            "/getpage.lua?pid=1005&nextpage=status_dsl_t.lua"
+            "/getpage.lua?pid=1005&nextpage=status_dsl_t.lua",
+            "/getpage.lua?pid=1002&nextpage=status_dsl_t.gch"
         )
 
         for (ep in statusEndpoints) {
-            val body = safeGet(client, "$baseUrl$ep") ?: continue
-            if (sessionToken == null) {
-                sessionToken = RouterHtmlParsers.extractZteSessionToken(body)
-            }
+            val body = safeGet(client, "$baseUrl$ep", baseUrl, isAjax = ep.contains("menuData")) ?: continue
             val xmlMap = RouterHtmlParsers.parseZteXmlParaMap(body)
             val tableMap = RouterHtmlParsers.parseHtmlTableRows(body)
             val jsMap = RouterHtmlParsers.parseZteTransferMeaning(body)
             val combined = xmlMap + jsMap + tableMap
+            if (combined.isEmpty()) continue
             if (ep.contains("dsl", true)) {
                 mergedDslMap.putAll(combined)
             } else {
                 mergedDeviceMap.putAll(combined)
-                // Some pages bundle DSL + Device Info together
                 mergedDslMap.putAll(combined)
             }
         }
 
-        // Try fetching connected devices / hosts
         val hostEndpoints = listOf(
-            "/?_type=menuData&_tag=accessdev_homepage_lua.lua&InstNum=5",
+            "/?_type=menuData&_tag=accessdev_homepage_lua.lua&InstNum=10",
             "/?_type=menuData&_tag=accessdev_landevs_lua.lua",
             "/?_type=menuData&_tag=wlan_associated_lua.lua"
         )
         for (ep in hostEndpoints) {
-            val body = safeGet(client, "$baseUrl$ep") ?: continue
+            val body = safeGet(client, "$baseUrl$ep", baseUrl, isAjax = true) ?: continue
             val parsed = RouterHtmlParsers.parseZteAccessDevicesXml(body)
             if (parsed.isNotEmpty()) {
-                devices.addAll(parsed.filter { newDev -> devices.none { it.macAddress == newDev.macAddress } })
+                devices.addAll(parsed.filter { nd -> devices.none { it.macAddress == nd.macAddress } })
             }
         }
 
@@ -113,12 +282,11 @@ class ZteLuaDriver : RouterDriver {
         )
         val dslStats = RouterHtmlParsers.parseDslStatsFromMap(mergedDslMap)
 
-        // Read WLAN basic info if exposed
-        val wifiBody = safeGet(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua")
-            ?: safeGet(client, "$baseUrl/common_page/net_wlan_conf_t.lua")
+        val wifiBody = safeGet(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua", baseUrl, isAjax = true)
+            ?: safeGet(client, "$baseUrl/common_page/net_wlan_conf_t.lua", baseUrl)
         val wifiBands = parseZteWifiBands(wifiBody)
 
-        onLog("ZTE-LUA", "تمت القراءة بنجاح — الطراز: ${deviceInfo.deviceType} (${deviceInfo.softwareVersion})", false)
+        onLog("ZTE-LUA", "تمت قراءة ${deviceInfo.deviceType} (${deviceInfo.softwareVersion}) • الأجهزة: ${devices.size}", false)
         return RouterOpResult.Success(
             RouterDashboardData(
                 deviceInfo = deviceInfo,
@@ -131,73 +299,95 @@ class ZteLuaDriver : RouterDriver {
         )
     }
 
-    private fun attemptZteLogin(
-        client: OkHttpClient,
-        baseUrl: String,
-        username: String,
-        password: String,
-        initialToken: String,
-        onLog: (String, String, Boolean) -> Unit
-    ): Triple<Boolean, String, Boolean> {
-        // Compute candidates in priority order; stop immediately on explicit lockout or wrong-password rejection
-        val hashedCandidates = if (initialToken.isNotBlank()) {
-            listOf(
-                "SHA256(pass+token)" to RouterCrypto.sha256Hex(password + initialToken),
-                "MD5(pass+token)" to RouterCrypto.md5Hex(password + initialToken),
-                "Plain+token" to password
-            )
-        } else {
-            listOf(
-                "SHA256(pass)" to RouterCrypto.sha256Hex(password),
-                "Plain" to password
-            )
-        }
-
-        // 1) Try modern ZTE V2 XML/AJAX login endpoint (H188A V2.0.1EG1T14_TE)
-        for ((mode, encodedPass) in hashedCandidates) {
-            onLog("ZTE-LUA", "محاولة دخول عبر loginData ($mode)...", false)
-            val body = FormBody.Builder()
-                .add("action", "login")
-                .add("Username", username)
-                .add("Password", encodedPass)
-                .add("Frm_Logintoken", initialToken)
-                .build()
-
-            val respText = safePost(client, "$baseUrl/?_type=loginData&_tag=login_entry", body)
-            if (respText != null) {
-                if (respText.contains("\"login_need_refresh\":true", true) ||
-                    respText.contains("loginErr", true) && respText.contains("0") ||
-                    respText.contains("sess_token", true) ||
-                    respText.contains("menuView", true) ||
-                    (respText.contains("{") && !respText.contains("error", true) && !respText.contains("login_error", true) && !respText.contains("lockingTime", true))
-                ) {
-                    return Triple(true, "OK", false)
-                }
-                if (respText.contains("lockingTime", true) && !respText.contains("\"lockingTime\":0", true)) {
-                    return Triple(false, "تم قفل الدخول مؤقتاً من الراوتر بسبب محاولات خاطئة متكررة. انتظر دقيقة ثم حاول.", true)
-                }
-            }
-        }
-
-        // 2) Fallback: classic root POST login form (used by many WE/Orange ZTE builds)
-        val rootFormBody = FormBody.Builder()
-            .add("action", "login")
-            .add("Username", username)
-            .add("Password", if (initialToken.isNotBlank()) RouterCrypto.sha256Hex(password + initialToken) else password)
-            .add("Frm_Logintoken", initialToken)
-            .add("frashnum", "")
-            .build()
-        onLog("ZTE-LUA", "محاولة دخول احتياطية عبر النموذج الرئيسي POST / ...", false)
-        val rootResp = safePost(client, "$baseUrl/", rootFormBody)
-        if (rootResp != null && !RouterHtmlParsers.isLoginFailureMessage(rootResp)) {
-            if (rootResp.contains("menuView", true) || rootResp.contains("logout", true) ||
-                rootResp.contains("statusMgr", true) || rootResp.contains("Device Information", true)
+    private fun verifySessionWithProtectedPage(client: OkHttpClient, baseUrl: String): Boolean {
+        val candidates = listOf(
+            "/?_type=menuData&_tag=devinfo_status_lua.lua" to true,
+            "/?_type=menuView&_tag=statusMgr&Menu3Location=0" to false,
+            "/common_page/status_devinfo_t.lua" to false
+        )
+        for ((path, ajax) in candidates) {
+            val probe = safeGet(client, "$baseUrl$path", baseUrl, isAjax = ajax) ?: continue
+            if (probe.contains("Frm_Logintoken", true) || probe.contains("type=\"password\"", true)) continue
+            if (probe.contains("SerialNumber", true) ||
+                probe.contains("HardwareVer", true) ||
+                probe.contains("SoftwareVer", true) ||
+                probe.contains("Device Information", true) ||
+                probe.contains("ModelName", true)
             ) {
-                return Triple(true, "OK", false)
+                return true
             }
         }
+        return false
+    }
 
-        return Triple(false, "لم ينجح تسجيل الدخول عبر ZTE Lua — تحقق من كلمة المرور أو جرّب البروتوكول التالي.", false)
+    private fun isAuthSuccessResponse(resp: String): Boolean {
+        if (RouterHtmlParsers.isLoginFailureMessage(resp)) return false
+        val low = resp.lowercase()
+        return Regex("""login_need_refresh["']?\s*:\s*true""").containsMatchIn(low) ||
+            (low.contains("\"sess_token\"") && !low.contains("\"error\"") && !low.contains("loginerrmsg")) ||
+            (low.contains("menuview") && low.contains("logout")) ||
+            low.contains("statusmgr") ||
+            low.contains("device information") ||
+            low.contains("top.gch")
+    }
+
+    private fun isLockedOutResponse(resp: String): Boolean {
+        val low = resp.lowercase()
+        val lockMatch = Regex("""lockingtime["']?\s*[:=]\s*["']?(\d+)""").find(low)
+        if (lockMatch != null) {
+            val secs = lockMatch.groupValues[1].toIntOrNull() ?: 0
+            if (secs > 0) return true
+        }
+        return low.contains("locked out") ||
+            low.contains("account locked") ||
+            low.contains("been locked") ||
+            low.contains("try again later")
+    }
+
+    private fun extractRemainingAttempts(resp: String): Int? {
+        val m = Regex("""(\d+)\s*(?:time|attempt)s?\s*left""", RegexOption.IGNORE_CASE).find(resp)
+            ?: Regex("""remaining[^0-9]{0,12}(\d+)""", RegexOption.IGNORE_CASE).find(resp)
+        return m?.groupValues?.get(1)?.toIntOrNull()
+    }
+
+    private fun buildPasswordEncodingOrder(
+        pass: String,
+        tok: String,
+        ctx: LoginPageContext
+    ): List<Pair<String, String>> {
+        val list = mutableListOf<Pair<String, String>>()
+        if (tok.isNotBlank()) {
+            if (ctx.hintedDoubleSha256) list.add("SHA256x2+tok" to RouterCrypto.sha256Hex(RouterCrypto.sha256Hex(pass) + tok))
+            if (ctx.hintedPlain) list.add("Plain+tok" to pass)
+            if (ctx.hintedMd5) list.add("MD5+tok" to RouterCrypto.md5Hex(pass + tok))
+
+            list.add("SHA256+tok" to RouterCrypto.sha256Hex(pass + tok))
+            list.add("SHA256x2+tok" to RouterCrypto.sha256Hex(RouterCrypto.sha256Hex(pass) + tok))
+            list.add("Plain+tok" to pass)
+            list.add("MD5+tok" to RouterCrypto.md5Hex(pass + tok))
+        } else {
+            list.add("SHA256" to RouterCrypto.sha256Hex(pass))
+            list.add("Plain" to pass)
+        }
+        return list.distinctBy { it.first }
+    }
+
+    private fun recomputeHash(mode: String, pass: String, token: String): String = when (mode) {
+        "SHA256+tok" -> RouterCrypto.sha256Hex(pass + token)
+        "SHA256x2+tok" -> RouterCrypto.sha256Hex(RouterCrypto.sha256Hex(pass) + token)
+        "MD5+tok" -> RouterCrypto.md5Hex(pass + token)
+        "SHA256" -> RouterCrypto.sha256Hex(pass)
+        else -> pass
+    }
+
+    private fun extractHiddenInput(html: String, name: String): String {
+        val p1 = Pattern.compile("""name=["']?${Pattern.quote(name)}["']?[^>]*value=["']([^"']*)["']""", Pattern.CASE_INSENSITIVE).matcher(html)
+        if (p1.find()) return p1.group(1).orEmpty()
+        val p2 = Pattern.compile("""value=["']([^"']*)["'][^>]*name=["']?${Pattern.quote(name)}["']?""", Pattern.CASE_INSENSITIVE).matcher(html)
+        if (p2.find()) return p2.group(1).orEmpty()
+        val p3 = Pattern.compile("""getObj\(["']${Pattern.quote(name)}["']\)\.value\s*=\s*["']([^"']*)["']""", Pattern.CASE_INSENSITIVE).matcher(html)
+        if (p3.find()) return p3.group(1).orEmpty()
+        return ""
     }
 
     override fun reboot(
@@ -206,14 +396,14 @@ class ZteLuaDriver : RouterDriver {
         baseUrl: String,
         onLog: (String, String, Boolean) -> Unit
     ): RouterOpResult<String> {
-        val page = safeGet(client, "$baseUrl/?_type=menuView&_tag=reboot")
+        val page = safeGet(client, "$baseUrl/?_type=menuView&_tag=reboot", baseUrl)
         val sessToken = page?.let { RouterHtmlParsers.extractZteSessionToken(it) } ?: ""
         val form = FormBody.Builder()
             .add("IF_ACTION", "Restart")
             .add("_sessionTOKEN", sessToken)
             .build()
         onLog("ZTE-LUA", "إرسال أمر إعادة التشغيل للراوتر...", false)
-        val resp = safePost(client, "$baseUrl/?_type=menuData&_tag=devmgr_restartmgr_lua.lua", form)
+        val resp = safePost(client, "$baseUrl/?_type=menuData&_tag=devmgr_restartmgr_lua.lua", baseUrl, form, isAjax = true)
         return if (resp != null && !resp.contains("error", true)) {
             RouterOpResult.Success("تم إرسال أمر إعادة التشغيل. سينقطع الاتصال لمدة دقيقة تقريباً.")
         } else {
@@ -228,8 +418,8 @@ class ZteLuaDriver : RouterDriver {
         band: WifiBandConfig,
         onLog: (String, String, Boolean) -> Unit
     ): RouterOpResult<String> {
-        val page = safeGet(client, "$baseUrl/?_type=menuView&_tag=wlanBasic")
-            ?: safeGet(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua")
+        val page = safeGet(client, "$baseUrl/?_type=menuView&_tag=wlanBasic", baseUrl)
+            ?: safeGet(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua", baseUrl, isAjax = true)
         val sessToken = page?.let { RouterHtmlParsers.extractZteSessionToken(it) } ?: ""
 
         val form = FormBody.Builder()
@@ -248,7 +438,7 @@ class ZteLuaDriver : RouterDriver {
             .build()
 
         onLog("ZTE-LUA", "تطبيق إعدادات ${band.bandLabel} (القناة ${band.channel}) على الراوتر...", false)
-        val resp = safePost(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua", form)
+        val resp = safePost(client, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua", baseUrl, form, isAjax = true)
         return if (resp != null && !resp.contains("error", true) && !resp.contains("IF_ERRORSTR\">FAIL", true)) {
             RouterOpResult.Success("تم إرسال تعديل ${band.bandLabel} (القناة ${band.channel}) إلى الراوتر بنجاح!")
         } else {
@@ -285,10 +475,19 @@ class ZteLuaDriver : RouterDriver {
         )
     }
 
-    private fun safeGet(client: OkHttpClient, url: String): String? {
+    private fun safeGet(
+        client: OkHttpClient,
+        url: String,
+        baseUrl: String,
+        isAjax: Boolean = false
+    ): String? {
         return try {
-            val req = Request.Builder().url(url).get().build()
-            client.newCall(req).execute().use { resp ->
+            val builder = Request.Builder()
+                .url(url)
+                .get()
+                .header("Referer", "$baseUrl/")
+            if (isAjax) builder.header("X-Requested-With", "XMLHttpRequest")
+            client.newCall(builder.build()).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.string() else null
             }
         } catch (_: Throwable) {
@@ -296,15 +495,31 @@ class ZteLuaDriver : RouterDriver {
         }
     }
 
-    private fun safePost(client: OkHttpClient, url: String, formBody: FormBody): String? {
+    private fun safePost(
+        client: OkHttpClient,
+        url: String,
+        baseUrl: String,
+        formBody: FormBody,
+        isAjax: Boolean = true
+    ): String? = safePostWithCode(client, url, baseUrl, formBody, isAjax)?.second
+
+    private fun safePostWithCode(
+        client: OkHttpClient,
+        url: String,
+        baseUrl: String,
+        formBody: FormBody,
+        isAjax: Boolean = true
+    ): Pair<Int, String>? {
         return try {
-            val req = Request.Builder()
+            val builder = Request.Builder()
                 .url(url)
                 .post(formBody)
-                .header("X-Requested-With", "XMLHttpRequest")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                resp.body?.string()
+                .header("Origin", baseUrl)
+                .header("Referer", "$baseUrl/")
+                .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            if (isAjax) builder.header("X-Requested-With", "XMLHttpRequest")
+            client.newCall(builder.build()).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
             }
         } catch (_: Throwable) {
             null

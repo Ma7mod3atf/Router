@@ -247,19 +247,35 @@ fun ConnectScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         if (connectionState.suggestWebFallback) {
-                            Button(
-                                onClick = onOpenWebFallback,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("fallback_webview_button"),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondary,
-                                    contentColor = MaterialTheme.colorScheme.onSecondary
-                                )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Outlined.Language, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("فتح بوابة المتصفح الذكية (بديل مضمون 100%)")
+                                Button(
+                                    onClick = {
+                                        val text = diagnosticLogs.joinToString("\n") { "${it.timestamp} [${it.step}] ${it.detail}" }
+                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cb?.setPrimaryClip(ClipData.newPlainText("RouterLink Logs", text))
+                                        onNotify("تم نسخ سجل التشخيص — شاركه لمعرفة رد الراوتر الدقيق.")
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("copy_failure_logs_button")
+                                ) {
+                                    Text("نسخ سجل الفحص", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenWebFallback,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("fallback_webview_button")
+                                ) {
+                                    Icon(Icons.Outlined.Language, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("دخول يدوي", maxLines = 1)
+                                }
                             }
                         }
                     }

@@ -32,6 +32,16 @@ class RouterConnectionEngine(
     private var activeDriver: RouterDriver? = null
     private var activeBaseUrl: String? = null
     private var activeHost: String = "192.168.1.1"
+    var lastReachableUrl: String? = null
+        private set
+
+    fun getCookieJar(): RouterCookieJar = cookieJar
+
+    fun onHeadlessSessionEstablished(baseUrl: String, protocol: RouterProtocol) {
+        activeBaseUrl = baseUrl.trimEnd('/')
+        activeHost = baseUrl.substringAfter("://").substringBefore("/").substringBefore(":").ifBlank { activeHost }
+        activeDriver = drivers.firstOrNull { it.protocol == protocol } ?: drivers.firstOrNull { it.protocol == RouterProtocol.ZTE_LUA_V2 }
+    }
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -55,6 +65,7 @@ class RouterConnectionEngine(
         onProgress: (message: String, current: Int, total: Int, protocolLabel: String) -> Unit
     ): RouterOpResult<RouterDashboardData> = withContext(Dispatchers.IO) {
         cookieJar.clear()
+        lastReachableUrl = null
         val host = credentials.host.trim()
             .removePrefix("http://")
             .removePrefix("https://")
@@ -108,6 +119,7 @@ class RouterConnectionEngine(
         }
 
         val targetUrl = reachableUrl
+        lastReachableUrl = targetUrl
         if (targetUrl == null) {
             val msg = "تعذر الوصول إلى عنوان الراوتر ($host). تأكد من الاتصال بالواي فاي وعدم تفعيل VPN أو أن العنوان صحيح (مثلاً 192.168.1.1 أو 192.168.0.1)."
             onLog(logEntry("ERROR", msg, LogSeverity.ERROR))
@@ -168,9 +180,10 @@ class RouterConnectionEngine(
             }
         }
 
-        val finalReason = "استجاب الراوتر على $targetUrl لكن لم يتطابق تسجيل الدخول مع البروتوكولات التلقائية. يمكنك فتح «بوابة المتصفح الذكية» المدمجة للدخول مباشرة واستخراج البيانات بنسبة 100%!"
-        onLog(logEntry("FALLBACK", finalReason, LogSeverity.WARNING))
-        return@withContext RouterOpResult.Failure(finalReason)
+        val summary = failures.take(2).joinToString(" | ")
+        val finalReason = "استجاب الراوتر على $targetUrl لكن لم تنجح البروتوكولات المباشرة ($summary)."
+        onLog(logEntry("FALLBACK", "الانتقال التلقائي لمحرك الدخول الصامت بجافاسكربت الراوتر...", LogSeverity.TRYING))
+        return@withContext RouterOpResult.Failure(finalReason, authRejected = false)
     }
 
     suspend fun rebootActiveRouter(

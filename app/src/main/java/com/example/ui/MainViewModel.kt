@@ -34,6 +34,7 @@ import com.example.network.RouterConnectionEngine
 import com.example.network.RouterHtmlParsers
 import com.example.network.RouterHttpClientFactory
 import com.example.network.RouterOpResult
+import com.example.network.SilentHeadlessRouterBridge
 import com.example.network.WifiChannelAnalyzer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +63,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = RouterRepository(database.routerDao())
     private val clientFactory = RouterHttpClientFactory(application)
     private val engine = RouterConnectionEngine(clientFactory)
+    private val headlessBridge = SilentHeadlessRouterBridge(application)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val _selectedTab = MutableStateFlow(AppTab.CONNECT)
@@ -229,7 +231,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _connectionState.value = ConnectionUiState.Connecting(
             progressMessage = "بدء الفحص التلقائي الذكي...",
             currentStrategyIndex = 0,
-            totalStrategies = 5,
+            totalStrategies = 6,
             currentProtocolName = "AUTO"
         )
         viewModelScope.launch {
@@ -237,7 +239,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 credentials = creds,
                 onLog = { entry -> appendLog(entry) },
                 onProgress = { msg, cur, total, label ->
-                    _connectionState.value = ConnectionUiState.Connecting(msg, cur, total, label)
+                    _connectionState.value = ConnectionUiState.Connecting(msg, cur, total + 1, label)
                 }
             )
             when (result) {
@@ -249,11 +251,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showMessage("تم الاتصال بنجاح براوتر ${data.deviceInfo.deviceType}!")
                 }
                 is RouterOpResult.Failure -> {
-                    _connectionState.value = ConnectionUiState.Failed(
-                        title = "لم يكتمل الاتصال التلقائي",
-                        reason = result.reason,
-                        suggestWebFallback = true
-                    )
+                    val reachable = engine.lastReachableUrl
+                    if (!result.authRejected && reachable != null) {
+                        _connectionState.value = ConnectionUiState.Connecting(
+                            progressMessage = "محاولة 6/6: الدخول الصامت عبر محرك الجافاسكربت...",
+                            currentStrategyIndex = 6,
+                            totalStrategies = 6,
+                            currentProtocolName = "AUTO-JS"
+                        )
+                        val bridgeRes = headlessBridge.connectSilently(
+                            baseUrl = reachable,
+                            credentials = creds,
+                            cookieJar = engine.getCookieJar(),
+                            onLog = { entry -> appendLog(entry) }
+                        )
+                        when (bridgeRes) {
+                            is RouterOpResult.Success -> {
+                                val data = bridgeRes.value
+                                engine.onHeadlessSessionEstablished(reachable, data.deviceInfo.activeProtocol)
+                                _connectionState.value = ConnectionUiState.Connected(data)
+                                _selectedTab.value = AppTab.DASHBOARD
+                                saveConnectedProfileAndSnapshot(creds, data)
+                                showMessage("تم الاتصال وسحب بيانات ${data.deviceInfo.deviceType} تلقائياً!")
+                            }
+                            is RouterOpResult.Failure -> {
+                                _connectionState.value = ConnectionUiState.Failed(
+                                    title = if (bridgeRes.authRejected) "رفض الراوتر بيانات الدخول" else "تعذر إتمام الدخول التلقائي",
+                                    reason = if (bridgeRes.authRejected) bridgeRes.reason else "${bridgeRes.reason}\nيمكنك نسخ سجل التشخيص بالأسفل لمراجعة رد الراوتر الدقيق.",
+                                    suggestWebFallback = !bridgeRes.authRejected
+                                )
+                            }
+                        }
+                    } else {
+                        _connectionState.value = ConnectionUiState.Failed(
+                            title = if (result.authRejected) "رفض الراوتر بيانات الدخول" else "لم يكتمل الاتصال التلقائي",
+                            reason = result.reason,
+                            suggestWebFallback = !result.authRejected
+                        )
+                    }
                 }
             }
         }

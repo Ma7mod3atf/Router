@@ -28,8 +28,9 @@ object RouterHtmlParsers {
             """getObj\(["']Frm_Logintoken["']\)\.value\s*=\s*["']([^"']+)["']""",
             """_sessionTOKEN\s*[:=]\s*["']([^"']+)["']""",
             """var\s+_sessionTmpToken\s*=\s*["']([^"']+)["']""",
-            """logintoken["']?\s*[:=]\s*["']?([A-Za-z0-9_=\-]+)["']?""",
-            """id=["']Frm_Logintoken["'][^>]*value=["']([^"']+)["']"""
+            """login_?token["']?\s*[:=]\s*["']?([A-Za-z0-9_=\-]+)["']?""",
+            """id=["']Frm_Logintoken["'][^>]*value=["']([^"']+)["']""",
+            """<ajax_response_xml_root[^>]*>\s*([^<\s]+)\s*</ajax_response_xml_root>"""
         )
         for (regex in patterns) {
             val match = Pattern.compile(regex, Pattern.CASE_INSENSITIVE).matcher(body)
@@ -69,7 +70,7 @@ object RouterHtmlParsers {
         val sb = StringBuffer()
         while (matcher.find()) {
             val code = matcher.group(1)?.toInt(16) ?: continue
-            matcher.appendReplacement(sb, code.toChar().toString())
+            matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(code.toChar().toString()))
         }
         matcher.appendTail(sb)
         return sb.toString()
@@ -390,9 +391,12 @@ object RouterHtmlParsers {
             low.contains("password is wrong") ||
             low.contains("incorrect password") ||
             low.contains("wrong password") ||
+            low.contains("user name or password is incorrect") ||
             low.contains("loginerr") ||
             low.contains("err_user_or_pwd") ||
-            low.contains("locked") ||
+            low.contains("account locked") ||
+            low.contains("is locked") ||
+            low.contains("locked out") ||
             low.contains("three times")
     }
 
