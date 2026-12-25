@@ -214,6 +214,108 @@ class LocalRouterIntegrationTest {
     }
 
     @Test
+    fun zteH188a_exactWeRealLogFlow_logintokenLuaAndPostRoot_succeeds() {
+        val secretPass = "WeRealPass2026"
+        val tokenSeq = AtomicInteger(86711537)
+        var currentToken = ""
+        val sessToken = "187354"
+        val authedSid = "SID_REAL_H188A"
+        val loginEntryGetCount = AtomicInteger(0)
+
+        val server = startServer { ex ->
+            val uri = ex.requestURI.toString()
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            val isAuthed = cookie.contains("SID=$authedSid")
+
+            when {
+                uri.contains("_type=loginData") -> {
+                    loginEntryGetCount.incrementAndGet()
+                    send(ex, 404, "text/plain", "Not Found")
+                }
+                uri.contains("/function_module/login_module/login_page/logintoken_lua.lua") -> {
+                    currentToken = tokenSeq.incrementAndGet().toString()
+                    send(ex, 200, "text/xml", "<ajax_response_xml_root>$currentToken</ajax_response_xml_root>")
+                }
+                ex.requestMethod == "POST" && uri == "/" -> {
+                    val form = parseForm(ex)
+                    val expected = RouterCrypto.sha256Hex(secretPass + currentToken)
+                    if (form["Frm_Username"] == "admin" &&
+                        form["Frm_Password"] == expected &&
+                        form["Frm_Logintoken"] == currentToken &&
+                        form["_sessionTOKEN"] == sessToken
+                    ) {
+                        send(
+                            ex,
+                            200,
+                            "text/html",
+                            """<html><body><div>Last login IP address: 192.168.1.12</div><div>Click this button to quickly configure the gateway.</div></body></html>""",
+                            setCookie = "SID=$authedSid; Path=/; HttpOnly"
+                        )
+                    } else {
+                        send(ex, 200, "text/html", "<html><body><input id='Frm_Username'><input id='Frm_Password'>login</body></html>")
+                    }
+                }
+                uri.contains("status_devinfo_t.lua") && isAuthed -> {
+                    send(
+                        ex,
+                        200,
+                        "text/html",
+                        """
+                        <table>
+                          <tr><td>Device Type</td><td>H188A</td></tr>
+                          <tr><td>Device Serial No.</td><td>ZTEERUYM8P11391</td></tr>
+                          <tr><td>Hardware Version</td><td>V2.0.2</td></tr>
+                          <tr><td>Software Version</td><td>V2.0.1EG1T14_TE</td></tr>
+                          <tr><td>Boot Version</td><td>V1.0.2</td></tr>
+                        </table>
+                        """.trimIndent()
+                    )
+                }
+                else -> send(
+                    ex,
+                    200,
+                    "text/html",
+                    """
+                    <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+                    <html><head><script>
+                      var _sessionTmpToken = "\x31\x38\x37\x33\x35\x34";
+                      PostData += "&_sessionTOKEN=" + _sessionTmpToken;}var procData = true;if (PostDataTmp.indexOf('x') >= 0) {}
+                    </script></head><body>
+                      <form><input id="Frm_Username" name="Frm_Username"><input id="Frm_Password" type="password" name="Frm_Password"></form>
+                    </body></html>
+                    """.trimIndent()
+                )
+            }
+        }
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val jar = RouterCookieJar()
+            val result = ZteLuaDriver().loginAndFetch(
+                client = makeClient(jar),
+                cookieJar = jar,
+                baseUrl = baseUrl,
+                credentials = RouterCredentials(host = "127.0.0.1", username = "admin", password = secretPass),
+                onLog = { _, _, _ -> }
+            )
+
+            assertTrue("Expected native ZTE-LUA success on real H188A log flow, got $result", result is RouterOpResult.Success)
+            val data = (result as RouterOpResult.Success).value
+            assertEquals("H188A", data.deviceInfo.deviceType)
+            assertEquals("V2.0.1EG1T14_TE", data.deviceInfo.softwareVersion)
+            assertEquals("ZTEERUYM8P11391", data.deviceInfo.serialNumber)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun extractZteLoginToken_doesNotMatchJsSessionConcatenation() {
+        val js = """PostData += "&_sessionTOKEN=" + _sessionTmpToken;}var procData = true;if (PostDataTmp.indexOf('foo') >= 0){}"""
+        assertEquals(null, com.example.network.RouterHtmlParsers.extractZteLoginToken(js))
+    }
+
+    @Test
     fun zteH188a_requiresInitialAndRotatedSessToken_succeeds() {
         val secretPass = "ExactWePass!2026"
         val tokenSeq = AtomicInteger(9000)

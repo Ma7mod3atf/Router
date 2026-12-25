@@ -48,7 +48,7 @@ class RouterEngineUnitTest {
     fun testExtractZteLoginTokenVariants() {
         assertEquals("98765432", RouterHtmlParsers.extractZteLoginToken("<ajax_response_xml_root>98765432</ajax_response_xml_root>"))
         assertEquals("tok_abc12", RouterHtmlParsers.extractZteLoginToken("""<input type="hidden" name="Frm_Logintoken" value="tok_abc12">"""))
-        assertEquals("sess_99", RouterHtmlParsers.extractZteLoginToken("""var _sessionTmpToken = "sess_99";"""))
+        assertEquals("sess_99", RouterHtmlParsers.extractZteSessionToken("""var _sessionTmpToken = "sess_99";"""))
     }
 
     @Test

@@ -89,12 +89,12 @@ class SilentHeadlessRouterBridge(private val context: Context) {
         }
 
         fun extractDataInsideAuthenticatedSession(wv: WebView) {
-            log(onLog, "تم تأكيد الدخول عبر محرك الجافاسكربت! جاري سحب بيانات الجهاز والخط والأجهزة...", LogSeverity.SUCCESS)
+            log(onLog, "تم تأكيد الدخول بنجاح داخل الراوتر! جاري سحب بيانات الجهاز والخط والأجهزة...", LogSeverity.SUCCESS)
             syncCookiesToOkHttp()
 
             val fetchJs = """
                 (async function() {
-                  var out = { tables: {}, xmls: [], jsons: {}, hostsJson: "", hostXml: "", pageText: (document.body ? document.body.innerText : '').slice(0, 600) };
+                  var out = { tables: {}, xmls: [], htmls: [], jsons: {}, hostsJson: "", hostXml: "", pageText: (document.body ? document.body.innerText : '').slice(0, 600) };
                   function scrapeDoc(doc) {
                     if (!doc) return;
                     doc.querySelectorAll('tr').forEach(function(r) {
@@ -112,21 +112,29 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                   });
 
                   var urls = [
+                    '/getpage.lua?pid=1005&nextpage=status_devinfo_t.lua',
+                    '/getpage.lua?pid=1005&nextpage=Internet_dsl_interface_t.lua',
+                    '/getpage.lua?pid=1005&nextpage=status_dsl_t.lua',
+                    '/common_page/status_devinfo_t.lua',
+                    '/common_page/devinfo_t.lua',
+                    '/common_page/status_dsl_t.lua',
+                    '/common_page/Internet_dsl_interface_t.lua',
+                    '/common_page/home_t.lua',
+                    '/common_page/home_associate_device_lua.lua',
                     '/?_type=menuData&_tag=devinfo_status_lua.lua',
                     '/?_type=menuData&_tag=status_dev_info_lua.lua',
                     '/?_type=menuData&_tag=dsl_interface_lua.lua',
                     '/?_type=menuData&_tag=dsl_status_lua.lua',
                     '/?_type=menuData&_tag=dsl_info_lua.lua',
                     '/?_type=menuData&_tag=home_t.lua',
-                    '/common_page/status_devinfo_t.lua',
-                    '/common_page/status_dsl_t.lua',
+                    '/?_type=menuData&_tag=accessdev_homepage_lua.lua&InstNum=10',
+                    '/?_type=menuData&_tag=wlan_basic_lua.lua',
+                    '/function_module/status_module/devinfo_lua.lua',
                     '/getpage.gch?pid=1002&nextpage=status_dev_info_t.gch',
                     '/getpage.gch?pid=1002&nextpage=status_dsl_t.gch',
                     '/api/system/deviceinfo',
                     '/api/ntwk/dslinfo',
-                    '/api/system/HostInfo',
-                    '/?_type=menuData&_tag=accessdev_homepage_lua.lua&InstNum=10',
-                    '/?_type=menuData&_tag=wlan_basic_lua.lua'
+                    '/api/system/HostInfo'
                   ];
                   for (var i = 0; i < urls.length; i++) {
                     try {
@@ -136,10 +144,13 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                       var txt = await r.text();
                       if (!txt || txt.length < 20) continue;
                       if (u.indexOf('HostInfo') >= 0) { out.hostsJson = txt; continue; }
-                      if (u.indexOf('accessdev') >= 0) { out.hostXml = txt; continue; }
+                      if (u.indexOf('accessdev') >= 0 || u.indexOf('associate_device') >= 0) { out.hostXml += '\n' + txt; }
                       if (txt.indexOf('<ParaName>') >= 0) { out.xmls.push(txt); }
+                      if (txt.indexOf('Transfer_meaning') >= 0 || txt.indexOf('ModelName') >= 0 || txt.indexOf('SoftwareVer') >= 0 || txt.indexOf('SerialNumber') >= 0 || txt.indexOf('DownstreamCurrRate') >= 0) {
+                        out.htmls.push(txt.slice(0, 60000));
+                      }
                       if (txt.trim().indexOf('{') === 0 || txt.indexOf('while(1)') === 0) { out.jsons[u] = txt; }
-                      if (txt.indexOf('<tr') >= 0 || txt.indexOf('Transfer_meaning') >= 0) {
+                      if (txt.indexOf('<tr') >= 0) {
                         var tmp = document.createElement('div');
                         tmp.innerHTML = txt;
                         scrapeDoc(tmp);
@@ -163,7 +174,7 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                                 val data = parseBridgePayload(decoded, host, cleanBase)
                                 log(onLog, "اكتمل السحب بنجاح — الطراز: ${data.deviceInfo.deviceType} (${data.deviceInfo.softwareVersion})", LogSeverity.SUCCESS)
                                 cleanupAndResume(RouterOpResult.Success(data))
-                            } else if (checkAttempts < 12) {
+                            } else if (checkAttempts < 14) {
                                 mainHandler.postDelayed(this, 600)
                             } else {
                                 cleanupAndResume(
@@ -254,10 +265,19 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                   }
 
                   var bodyTxt = (targetDoc.body ? targetDoc.body.innerText : '').toLowerCase();
-                  var hasLogout = !!targetDoc.querySelector('a[id*="logout" i], input[id*="logout" i], button[id*="logout" i], #logout, #btnLogout, [onclick*="logout" i]');
-                  var hasDevInfo = bodyTxt.indexOf('device information') >= 0 || bodyTxt.indexOf('software version') >= 0 || bodyTxt.indexOf('hardware version') >= 0 || bodyTxt.indexOf('dsl status') >= 0;
+                  var hasLogout = !!targetDoc.querySelector('a[id*="logout" i], input[id*="logout" i], button[id*="logout" i], a[id*="logoff" i], input[id*="logoff" i], button[id*="logoff" i], span[id*="logout" i], span[id*="logoff" i], #logout, #btnLogout, #LogOff, [onclick*="logout" i], [onclick*="logoff" i]');
+                  var hasAuthBanner = bodyTxt.indexOf('last login ip') >= 0 ||
+                                      bodyTxt.indexOf('click this button to quickly configure') >= 0 ||
+                                      bodyTxt.indexOf('management & diagnosis') >= 0 ||
+                                      bodyTxt.indexOf('local network') >= 0 && bodyTxt.indexOf('internet') >= 0 ||
+                                      bodyTxt.indexOf('device information') >= 0 ||
+                                      bodyTxt.indexOf('software version') >= 0 ||
+                                      bodyTxt.indexOf('hardware version') >= 0 ||
+                                      bodyTxt.indexOf('dsl status') >= 0 ||
+                                      bodyTxt.indexOf('log off') >= 0 ||
+                                      bodyTxt.indexOf('logout') >= 0;
 
-                  if (hasLogout || hasDevInfo || (!pwdField && bodyTxt.length > 120 && bodyTxt.indexOf('login') < 0 && bodyTxt.indexOf('password') < 0)) {
+                  if (hasLogout || hasAuthBanner || (${if (loginSubmitted) "true" else "false"} && !pwdField && bodyTxt.length > 60)) {
                     return 'AUTHENTICATED';
                   }
 
@@ -330,8 +350,15 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                     }
                     state.startsWith("ERR_OTHER:") -> {
                         val msg = state.removePrefix("ERR_OTHER:")
-                        log(onLog, "رسالة من صفحة الراوتر: $msg", LogSeverity.WARNING)
-                        mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 1000)
+                        val low = msg.lowercase()
+                        if (low.contains("last login ip") || low.contains("quickly configure")) {
+                            extractDataInsideAuthenticatedSession(wv)
+                        } else {
+                            if (pollCount <= 3 || pollCount % 4 == 0) {
+                                log(onLog, "رسالة من صفحة الراوتر: $msg", LogSeverity.WARNING)
+                            }
+                            mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 1000)
+                        }
                     }
                     else -> mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 900)
                 }
@@ -423,6 +450,17 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                     val m = RouterHtmlParsers.parseZteXmlParaMap(xml)
                     mergedDev.putAll(m)
                     mergedDsl.putAll(m)
+                }
+            }
+            root.optJSONArray("htmls")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val html = arr.optString(i)
+                    val m1 = RouterHtmlParsers.parseZteTransferMeaning(html)
+                    val m2 = RouterHtmlParsers.parseHtmlTableRows(html)
+                    mergedDev.putAll(m1)
+                    mergedDev.putAll(m2)
+                    mergedDsl.putAll(m1)
+                    mergedDsl.putAll(m2)
                 }
             }
             root.optJSONObject("jsons")?.let { jsons ->

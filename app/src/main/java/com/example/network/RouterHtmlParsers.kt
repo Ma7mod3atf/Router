@@ -22,15 +22,12 @@ object RouterHtmlParsers {
      */
     fun extractZteLoginToken(body: String): String? {
         val patterns = listOf(
-            """<ajax_response_xml_root>\s*([^<\s]+)\s*</ajax_response_xml_root>""",
-            """name=["']?Frm_Logintoken["']?[^>]*value=["']([^"']+)["']""",
-            """value=["']([^"']+)["'][^>]*name=["']?Frm_Logintoken["']?""",
-            """getObj\(["']Frm_Logintoken["']\)\.value\s*=\s*["']([^"']+)["']""",
-            """_sessionTOKEN\s*[:=]\s*["']([^"']+)["']""",
-            """var\s+_sessionTmpToken\s*=\s*["']([^"']+)["']""",
-            """login_?token["']?\s*[:=]\s*["']?([A-Za-z0-9_=\-]+)["']?""",
-            """id=["']Frm_Logintoken["'][^>]*value=["']([^"']+)["']""",
-            """<ajax_response_xml_root[^>]*>\s*([^<\s]+)\s*</ajax_response_xml_root>"""
+            """<ajax_response_xml_root[^>]*>\s*([A-Za-z0-9_=\-]{4,64})\s*</ajax_response_xml_root>""",
+            """name=["']?Frm_Logintoken["']?[^>]*value=["']([A-Za-z0-9_=\-]{1,64})["']""",
+            """value=["']([A-Za-z0-9_=\-]{1,64})["'][^>]*name=["']?Frm_Logintoken["']?""",
+            """getObj\(["']Frm_Logintoken["']\)\.value\s*=\s*["']([A-Za-z0-9_=\-]{1,64})["']""",
+            """id=["']Frm_Logintoken["'][^>]*value=["']([A-Za-z0-9_=\-]{1,64})["']""",
+            """login_?token["']?\s*[:=]\s*["']([A-Za-z0-9_=\-]{4,64})["']"""
         )
         for (regex in patterns) {
             val match = Pattern.compile(regex, Pattern.CASE_INSENSITIVE).matcher(body)

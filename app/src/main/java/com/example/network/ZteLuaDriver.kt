@@ -30,9 +30,11 @@ class ZteLuaDriver : RouterDriver {
     private data class LoginPageContext(
         val html: String,
         val loginToken: String,
+        val tokenEndpoint: String?,
         val checkToken: String,
         val sessionToken: String,
         val usesFrmFields: Boolean,
+        val hasLoginDataApi: Boolean,
         val hintedDoubleSha256: Boolean,
         val hintedPlain: Boolean,
         val hintedMd5: Boolean
@@ -75,33 +77,37 @@ class ZteLuaDriver : RouterDriver {
         } ?: (landing + "\n" + loginView + "\n" + commonLogin)
 
         // STEP 2: Probe ALL known ZTE dynamic token endpoints for Frm_Logintoken
-        val tokenUrls = listOf(
-            "/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}",
-            "/function_module/login_module/login_page/logintoken_lua.lua?_=${System.currentTimeMillis()}",
-            "/common_page/login_token_lua.lua?_=${System.currentTimeMillis()}"
+        val tokenPaths = listOf(
+            "/?_type=loginData&_tag=login_token",
+            "/function_module/login_module/login_page/logintoken_lua.lua",
+            "/common_page/login_token_lua.lua"
         )
         var dynamicToken = ""
-        var tokenEndpointWorked = false
-        for (tu in tokenUrls) {
-            val resp = safeGet(client, "$baseUrl$tu", baseUrl, isAjax = true) ?: continue
+        var activeTokenPath: String? = null
+        for (tp in tokenPaths) {
+            val sep = if (tp.contains("?")) "&" else "?"
+            val resp = safeGet(client, "$baseUrl$tp${sep}_=${System.currentTimeMillis()}", baseUrl, isAjax = true) ?: continue
             val extracted = RouterHtmlParsers.extractZteLoginToken(resp)
                 ?: resp.trim().takeIf { it.matches(Regex("[A-Za-z0-9]{4,32}")) }
             if (!extracted.isNullOrBlank()) {
                 dynamicToken = extracted
-                tokenEndpointWorked = true
-                onLog("ZTE-LUA", "تم جلب LoginToken من ${tu.substringBefore("&_=")} (${extracted.take(6)}...)", false)
+                activeTokenPath = tp
+                onLog("ZTE-LUA", "تم جلب LoginToken من $tp (${extracted.take(6)}...)", false)
                 break
             }
         }
 
+        val hasLoginDataApi = entrySessToken.isNotBlank() || activeTokenPath?.contains("loginData") == true
+        val pageHasFrmFields = combinedHtml.contains("Frm_Username", true) || combinedHtml.contains("Frm_Password", true)
+
         val ctx = LoginPageContext(
             html = combinedHtml,
             loginToken = dynamicToken.ifBlank { RouterHtmlParsers.extractZteLoginToken(combinedHtml).orEmpty() },
+            tokenEndpoint = activeTokenPath,
             checkToken = extractHiddenInput(combinedHtml, "Frm_Loginchecktoken"),
             sessionToken = entrySessToken.ifBlank { RouterHtmlParsers.extractZteSessionToken(combinedHtml).orEmpty() },
-            usesFrmFields = !loginEntryGet.contains("sess_token") &&
-                !tokenEndpointWorked &&
-                (combinedHtml.contains("Frm_Username", true) || combinedHtml.contains("Frm_Password", true)),
+            usesFrmFields = pageHasFrmFields || activeTokenPath?.contains("logintoken_lua.lua") == true,
+            hasLoginDataApi = hasLoginDataApi,
             hintedDoubleSha256 = combinedHtml.contains("SHA256(SHA256", true) ||
                 combinedHtml.contains("sha256(sha256", true) ||
                 combinedHtml.contains("stored_hash", true) ||
@@ -112,7 +118,7 @@ class ZteLuaDriver : RouterDriver {
 
         onLog(
             "ZTE-LUA",
-            "تحليل النموذج: token=${ctx.loginToken.ifBlank { "none" }} sess=${ctx.sessionToken.take(6).ifBlank { "none" }} check=${ctx.checkToken.ifBlank { "none" }} frm=${ctx.usesFrmFields}",
+            "تحليل النموذج: token=${ctx.loginToken.ifBlank { "none" }} sess=${ctx.sessionToken.take(6).ifBlank { "none" }} check=${ctx.checkToken.ifBlank { "none" }} frm=${ctx.usesFrmFields} api=${ctx.hasLoginDataApi}",
             false
         )
 
@@ -139,20 +145,19 @@ class ZteLuaDriver : RouterDriver {
 
         val encodings = buildPasswordEncodingOrder(pass, currentTok, ctx)
 
-        val endpoints = listOf(
-            "/?_type=loginData&_tag=login_entry",
-            "/",
-            "/common_page/login.lua",
-            "/login.gch"
-        )
+        val endpoints = if (ctx.tokenEndpoint?.contains("logintoken_lua.lua") == true && !ctx.hasLoginDataApi) {
+            // H188A V2.0.1EG1T14_TE / H168N V3.5 posts directly to "/" with Frm_Username + Frm_Password!
+            listOf("/", "/common_page/login.lua")
+        } else {
+            listOf("/?_type=loginData&_tag=login_entry", "/", "/common_page/login.lua", "/login.gch")
+        }
 
         // Try the most likely endpoint + field pair + hash mode cleanly
-        // Always rotate BOTH Frm_Logintoken AND _sessionTOKEN on retries to match ZTE HTTPD state
+        // Always refresh BOTH Frm_Logintoken (from the EXACT working endpoint!) AND _sessionTOKEN
         var triedCount = 0
         for (ep in endpoints) {
             val isAjax = ep.contains("loginData")
             val fieldPairs = if (isAjax) {
-                // AJAX loginData ALWAYS expects Username / Password first
                 listOf("Username" to "Password")
             } else if (ctx.usesFrmFields) {
                 listOf("Frm_Username" to "Frm_Password", "Username" to "Password")
@@ -166,13 +171,16 @@ class ZteLuaDriver : RouterDriver {
                 for ((hashName, encodedPass) in encodings) {
                     if (skipEndpoint) break
                     // Keep total active login POST attempts conservative to protect the router lockout counter
-                    if (triedCount >= 5) break
-                    triedCount++
+                    if (triedCount >= 4) break
 
-                    // Refresh one-time token for XML login_entry on retries
-                    if (triedCount > 1 && isAjax) {
-                        val freshTok = safeGet(client, "$baseUrl/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}", baseUrl, isAjax = true)
-                            ?.let { RouterHtmlParsers.extractZteLoginToken(it) }
+                    // Refresh one-time token from the exact token endpoint that worked on this router
+                    if (triedCount > 0 && ctx.tokenEndpoint != null) {
+                        val sep = if (ctx.tokenEndpoint.contains("?")) "&" else "?"
+                        val freshTok = safeGet(client, "$baseUrl${ctx.tokenEndpoint}${sep}_=${System.currentTimeMillis()}", baseUrl, isAjax = true)
+                            ?.let { resp ->
+                                RouterHtmlParsers.extractZteLoginToken(resp)
+                                    ?: resp.trim().takeIf { it.matches(Regex("[A-Za-z0-9]{4,32}")) }
+                            }
                         if (!freshTok.isNullOrBlank()) currentTok = freshTok
                     }
 
@@ -199,17 +207,23 @@ class ZteLuaDriver : RouterDriver {
 
                     val (code, respText) = postRes
                     if (code == 404 || code == 405 || code == 501) {
+                        // Do NOT burn retry budget on unsupported endpoints
                         onLog("ZTE-LUA", "$ep غير مدعوم (HTTP $code) — تخطي", false)
                         skipEndpoint = true
                         break
                     }
 
-                    // Always capture rotated sess_token returned by ZTE on failed POSTs!
+                    triedCount++
+
+                    // Always capture rotated sess_token OR _sessionTmpToken returned by ZTE!
                     extractJsonString(respText, "sess_token")?.takeIf { it.isNotBlank() }?.let {
                         currentSessTok = it
                     }
+                    RouterHtmlParsers.extractZteSessionToken(respText)?.takeIf { it.isNotBlank() }?.let {
+                        currentSessTok = it
+                    }
 
-                    val snippet = respText.replace(Regex("\\s+"), " ").take(140)
+                    val snippet = respText.replace(Regex("\\s+"), " ").take(120)
                     onLog("ZTE-LUA", "$ep [$uKey/$hashName] HTTP $code → $snippet", false)
 
                     if (isLockedOutResponse(respText)) {
@@ -258,15 +272,19 @@ class ZteLuaDriver : RouterDriver {
             "/?_type=menuData&_tag=devinfo_status_lua.lua",
             "/?_type=menuData&_tag=status_dev_info_lua.lua",
             "/?_type=menuData&_tag=home_t.lua",
+            "/getpage.lua?pid=1005&nextpage=status_devinfo_t.lua",
+            "/getpage.lua?pid=1005&nextpage=home_t.lua",
             "/common_page/devinfo_t.lua",
             "/common_page/status_devinfo_t.lua",
-            "/getpage.lua?pid=1005&nextpage=status_devinfo_t.lua",
+            "/common_page/home_t.lua",
             "/getpage.lua?pid=1002&nextpage=status_dev_info_t.gch",
             "/?_type=menuData&_tag=dsl_interface_lua.lua",
             "/?_type=menuData&_tag=dsl_status_lua.lua",
             "/?_type=menuData&_tag=dsl_info_lua.lua",
-            "/common_page/status_dsl_t.lua",
+            "/getpage.lua?pid=1005&nextpage=Internet_dsl_interface_t.lua",
             "/getpage.lua?pid=1005&nextpage=status_dsl_t.lua",
+            "/common_page/status_dsl_t.lua",
+            "/common_page/Internet_dsl_interface_t.lua",
             "/getpage.lua?pid=1002&nextpage=status_dsl_t.gch"
         )
 
@@ -327,7 +345,8 @@ class ZteLuaDriver : RouterDriver {
         val candidates = listOf(
             "/?_type=menuData&_tag=devinfo_status_lua.lua" to true,
             "/?_type=menuView&_tag=statusMgr&Menu3Location=0" to false,
-            "/common_page/status_devinfo_t.lua" to false
+            "/common_page/status_devinfo_t.lua" to false,
+            "/getpage.lua?pid=1005&nextpage=status_devinfo_t.lua" to false
         )
         for ((path, ajax) in candidates) {
             val probe = safeGet(client, "$baseUrl$path", baseUrl, isAjax = ajax) ?: continue
@@ -336,7 +355,8 @@ class ZteLuaDriver : RouterDriver {
                 probe.contains("HardwareVer", true) ||
                 probe.contains("SoftwareVer", true) ||
                 probe.contains("Device Information", true) ||
-                probe.contains("ModelName", true)
+                probe.contains("ModelName", true) ||
+                probe.contains("Last login IP", true)
             ) {
                 return true
             }
@@ -350,6 +370,8 @@ class ZteLuaDriver : RouterDriver {
         return Regex("""login_need_refresh["']?\s*:\s*true""").containsMatchIn(low) ||
             (low.contains("\"sess_token\"") && !low.contains("\"error\"") && !low.contains("loginerrmsg")) ||
             (low.contains("menuview") && low.contains("logout")) ||
+            low.contains("last login ip") ||
+            low.contains("quickly configure the gateway") ||
             low.contains("statusmgr") ||
             low.contains("device information") ||
             low.contains("top.gch")
