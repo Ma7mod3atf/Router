@@ -246,25 +246,25 @@ fun ConnectScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        if (connectionState.suggestWebFallback) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val text = diagnosticLogs.joinToString("\n") { "${it.timestamp} [${it.step}] ${it.detail}" }
+                                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cb?.setPrimaryClip(ClipData.newPlainText("RouterLink Logs", text))
+                                    onNotify("تم نسخ سجل التشخيص — شاركه لمعرفة رد الراوتر الدقيق.")
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("copy_failure_logs_button")
                             ) {
-                                Button(
-                                    onClick = {
-                                        val text = diagnosticLogs.joinToString("\n") { "${it.timestamp} [${it.step}] ${it.detail}" }
-                                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                        cb?.setPrimaryClip(ClipData.newPlainText("RouterLink Logs", text))
-                                        onNotify("تم نسخ سجل التشخيص — شاركه لمعرفة رد الراوتر الدقيق.")
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("copy_failure_logs_button")
-                                ) {
-                                    Text("نسخ سجل الفحص", maxLines = 1)
-                                }
+                                Text("نسخ سجل الفحص", maxLines = 1)
+                            }
+                            if (connectionState.suggestWebFallback) {
                                 OutlinedButton(
                                     onClick = onOpenWebFallback,
                                     modifier = Modifier

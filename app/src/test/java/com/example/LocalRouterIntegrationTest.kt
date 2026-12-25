@@ -214,6 +214,97 @@ class LocalRouterIntegrationTest {
     }
 
     @Test
+    fun zteH188a_requiresInitialAndRotatedSessToken_succeeds() {
+        val secretPass = "ExactWePass!2026"
+        val tokenSeq = AtomicInteger(9000)
+        var currentLoginToken = ""
+        var currentSessToken = "SESS_INIT_111"
+        val sawInitialEntryGet = AtomicBoolean(false)
+        val authedSid = "SID_SESS_OK_77"
+
+        val server = startServer { ex ->
+            val uri = ex.requestURI.toString()
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            val isAuthed = cookie.contains("SID=$authedSid")
+
+            when {
+                ex.requestMethod == "GET" && uri.contains("_tag=login_entry") -> {
+                    sawInitialEntryGet.set(true)
+                    send(ex, 200, "application/json", """{"sess_token":"$currentSessToken","lockingTime":0}""")
+                }
+                uri.contains("_tag=login_token") -> {
+                    currentLoginToken = tokenSeq.incrementAndGet().toString()
+                    send(ex, 200, "text/xml", "<ajax_response_xml_root>$currentLoginToken</ajax_response_xml_root>")
+                }
+                ex.requestMethod == "POST" && uri.contains("_tag=login_entry") -> {
+                    val form = parseForm(ex)
+                    val expectedPass = RouterCrypto.sha256Hex(secretPass + currentLoginToken)
+                    if (sawInitialEntryGet.get() &&
+                        form["_sessionTOKEN"] == currentSessToken &&
+                        form["Username"] == "admin" &&
+                        form["Password"] == expectedPass
+                    ) {
+                        send(
+                            ex,
+                            200,
+                            "application/json",
+                            """{"login_need_refresh":true,"sess_token":"SESS_AUTHED"}""",
+                            setCookie = "SID=$authedSid; Path=/; HttpOnly"
+                        )
+                    } else {
+                        currentSessToken = "SESS_ROTATED_${tokenSeq.incrementAndGet()}"
+                        send(
+                            ex,
+                            200,
+                            "application/json",
+                            """{"lockingTime":0,"sess_token":"$currentSessToken","loginErrMsg":"User name or password is incorrect"}"""
+                        )
+                    }
+                }
+                uri.contains("devinfo_status_lua.lua") && isAuthed -> {
+                    send(
+                        ex,
+                        200,
+                        "text/xml",
+                        """
+                        <ajax_response_xml_root>
+                          <ParaName>ModelName</ParaName><ParaValue>H188A</ParaValue>
+                          <ParaName>SoftwareVer</ParaName><ParaValue>V2.0.1EG1T14_TE</ParaValue>
+                        </ajax_response_xml_root>
+                        """.trimIndent()
+                    )
+                }
+                else -> send(
+                    ex,
+                    200,
+                    "text/html",
+                    "<html><body><!-- Frm_Username decoy in template -->Login</body></html>"
+                )
+            }
+        }
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val jar = RouterCookieJar()
+            val result = ZteLuaDriver().loginAndFetch(
+                client = makeClient(jar),
+                cookieJar = jar,
+                baseUrl = baseUrl,
+                credentials = RouterCredentials(host = "127.0.0.1", username = "admin", password = secretPass),
+                onLog = { _, _, _ -> }
+            )
+
+            assertTrue("Expected initial GET login_entry to be called", sawInitialEntryGet.get())
+            assertTrue("Expected Success with rotated sess_token, got $result", result is RouterOpResult.Success)
+            val data = (result as RouterOpResult.Success).value
+            assertEquals("H188A", data.deviceInfo.deviceType)
+            assertEquals("V2.0.1EG1T14_TE", data.deviceInfo.softwareVersion)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
     fun zteH188a_doubleSha256_withoutZteTextInLanding_succeeds() {
         val secretPass = "DoubleHashPass99"
         val tokenSeq = AtomicInteger(5000)

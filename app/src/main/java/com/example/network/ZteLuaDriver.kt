@@ -50,8 +50,23 @@ class ZteLuaDriver : RouterDriver {
 
         onLog("ZTE-LUA", "فحص صفحة الدخول ورؤوس الجلسة على $baseUrl ...", false)
         val landing = safeGet(client, "$baseUrl/", baseUrl) ?: ""
-        val loginView = safeGet(client, "$baseUrl/?_type=loginView&_tag=login_entry", baseUrl) ?: ""
-        val commonLogin = if (landing.length < 1500 && loginView.length < 1500) {
+
+        // STEP 1 (CRITICAL for H188A V2.0.1EG1T14_TE / V3.x / F670L):
+        // Request GET /?_type=loginData&_tag=login_entry FIRST to initialize session cookie & retrieve sess_token!
+        val loginEntryGet = safeGet(client, "$baseUrl/?_type=loginData&_tag=login_entry&_=${System.currentTimeMillis()}", baseUrl, isAjax = true) ?: ""
+        val entrySessToken = extractJsonString(loginEntryGet, "sess_token").orEmpty()
+        if (loginEntryGet.isNotBlank()) {
+            onLog("ZTE-LUA", "رد login_entry الأولي: ${loginEntryGet.replace(Regex("\\s+"), " ").take(100)}", false)
+            if (isLockedOutResponse(loginEntryGet)) {
+                val secs = extractLockingSeconds(loginEntryGet)
+                return RouterOpResult.Failure("الراوتر مقفل مؤقتاً (${secs}ث) بسبب محاولات سابقة. انتظر ثم أعد المحاولة.", authRejected = true)
+            }
+        }
+
+        val loginView = if (loginEntryGet.isBlank() && landing.length < 1500) {
+            safeGet(client, "$baseUrl/?_type=loginView&_tag=login_entry", baseUrl) ?: ""
+        } else ""
+        val commonLogin = if (landing.length < 1500 && loginView.length < 1500 && loginEntryGet.isBlank()) {
             safeGet(client, "$baseUrl/common_page/login.lua", baseUrl) ?: ""
         } else ""
 
@@ -59,20 +74,22 @@ class ZteLuaDriver : RouterDriver {
             it.contains("password", true) || it.contains("login", true) || it.contains("token", true)
         } ?: (landing + "\n" + loginView + "\n" + commonLogin)
 
-        // Probe ALL known ZTE dynamic token endpoints
+        // STEP 2: Probe ALL known ZTE dynamic token endpoints for Frm_Logintoken
         val tokenUrls = listOf(
             "/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}",
             "/function_module/login_module/login_page/logintoken_lua.lua?_=${System.currentTimeMillis()}",
             "/common_page/login_token_lua.lua?_=${System.currentTimeMillis()}"
         )
         var dynamicToken = ""
+        var tokenEndpointWorked = false
         for (tu in tokenUrls) {
             val resp = safeGet(client, "$baseUrl$tu", baseUrl, isAjax = true) ?: continue
             val extracted = RouterHtmlParsers.extractZteLoginToken(resp)
                 ?: resp.trim().takeIf { it.matches(Regex("[A-Za-z0-9]{4,32}")) }
             if (!extracted.isNullOrBlank()) {
                 dynamicToken = extracted
-                onLog("ZTE-LUA", "تم جلب LoginToken من $tu (${extracted.take(6)}...)", false)
+                tokenEndpointWorked = true
+                onLog("ZTE-LUA", "تم جلب LoginToken من ${tu.substringBefore("&_=")} (${extracted.take(6)}...)", false)
                 break
             }
         }
@@ -81,19 +98,21 @@ class ZteLuaDriver : RouterDriver {
             html = combinedHtml,
             loginToken = dynamicToken.ifBlank { RouterHtmlParsers.extractZteLoginToken(combinedHtml).orEmpty() },
             checkToken = extractHiddenInput(combinedHtml, "Frm_Loginchecktoken"),
-            sessionToken = RouterHtmlParsers.extractZteSessionToken(combinedHtml).orEmpty(),
-            usesFrmFields = combinedHtml.contains("Frm_Username", true) || combinedHtml.contains("Frm_Password", true),
+            sessionToken = entrySessToken.ifBlank { RouterHtmlParsers.extractZteSessionToken(combinedHtml).orEmpty() },
+            usesFrmFields = !loginEntryGet.contains("sess_token") &&
+                !tokenEndpointWorked &&
+                (combinedHtml.contains("Frm_Username", true) || combinedHtml.contains("Frm_Password", true)),
             hintedDoubleSha256 = combinedHtml.contains("SHA256(SHA256", true) ||
                 combinedHtml.contains("sha256(sha256", true) ||
                 combinedHtml.contains("stored_hash", true) ||
                 combinedHtml.contains("cryptPass", true),
-            hintedPlain = !combinedHtml.contains("sha256", true) && !combinedHtml.contains("md5", true) && combinedHtml.contains("Frm_Logintoken", true),
+            hintedPlain = !combinedHtml.contains("sha256", true) && !combinedHtml.contains("md5", true) && combinedHtml.contains("Frm_Logintoken", true) && loginEntryGet.isBlank(),
             hintedMd5 = combinedHtml.contains("hex_md5", true) || combinedHtml.contains("md5(", true)
         )
 
         onLog(
             "ZTE-LUA",
-            "تحليل النموذج: token=${ctx.loginToken.ifBlank { "none" }} check=${ctx.checkToken.ifBlank { "none" }} frm=${ctx.usesFrmFields}",
+            "تحليل النموذج: token=${ctx.loginToken.ifBlank { "none" }} sess=${ctx.sessionToken.take(6).ifBlank { "none" }} check=${ctx.checkToken.ifBlank { "none" }} frm=${ctx.usesFrmFields}",
             false
         )
 
@@ -114,21 +133,11 @@ class ZteLuaDriver : RouterDriver {
         onLog: (String, String, Boolean) -> Unit
     ): Triple<Boolean, String, Boolean> {
         val pass = credentials.password
-        val user = credentials.username.ifBlank { "admin" }
-        val tok = ctx.loginToken
+        val user = credentials.username.trim().ifBlank { "admin" }
+        var currentTok = ctx.loginToken
+        var currentSessTok = ctx.sessionToken
 
-        val encodings = buildPasswordEncodingOrder(pass, tok, ctx)
-        val fieldPairs = if (ctx.usesFrmFields) {
-            listOf(
-                ("Frm_Username" to "Frm_Password"),
-                ("Username" to "Password")
-            )
-        } else {
-            listOf(
-                ("Username" to "Password"),
-                ("Frm_Username" to "Frm_Password")
-            )
-        }
+        val encodings = buildPasswordEncodingOrder(pass, currentTok, ctx)
 
         val endpoints = listOf(
             "/?_type=loginData&_tag=login_entry",
@@ -138,27 +147,37 @@ class ZteLuaDriver : RouterDriver {
         )
 
         // Try the most likely endpoint + field pair + hash mode cleanly
-        // Stop immediately on active lockout to avoid locking the router
+        // Always rotate BOTH Frm_Logintoken AND _sessionTOKEN on retries to match ZTE HTTPD state
         var triedCount = 0
         for (ep in endpoints) {
+            val isAjax = ep.contains("loginData")
+            val fieldPairs = if (isAjax) {
+                // AJAX loginData ALWAYS expects Username / Password first
+                listOf("Username" to "Password")
+            } else if (ctx.usesFrmFields) {
+                listOf("Frm_Username" to "Frm_Password", "Username" to "Password")
+            } else {
+                listOf("Username" to "Password", "Frm_Username" to "Frm_Password")
+            }
+
             var skipEndpoint = false
             for ((uKey, pKey) in fieldPairs) {
                 if (skipEndpoint) break
                 for ((hashName, encodedPass) in encodings) {
                     if (skipEndpoint) break
-                    // Keep total active login POST attempts conservative when talking to real routers
-                    if (triedCount >= 6) break
+                    // Keep total active login POST attempts conservative to protect the router lockout counter
+                    if (triedCount >= 5) break
                     triedCount++
 
-                    // Refresh token for XML login_entry on retries if router regenerates one-time tokens
-                    val activeToken = if (triedCount > 1 && ep.contains("loginData")) {
-                        safeGet(client, "$baseUrl/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}", baseUrl, isAjax = true)
+                    // Refresh one-time token for XML login_entry on retries
+                    if (triedCount > 1 && isAjax) {
+                        val freshTok = safeGet(client, "$baseUrl/?_type=loginData&_tag=login_token&_=${System.currentTimeMillis()}", baseUrl, isAjax = true)
                             ?.let { RouterHtmlParsers.extractZteLoginToken(it) }
-                            ?: tok
-                    } else tok
+                        if (!freshTok.isNullOrBlank()) currentTok = freshTok
+                    }
 
-                    val passToSend = if (activeToken != tok && activeToken.isNotBlank()) {
-                        recomputeHash(hashName, pass, activeToken)
+                    val passToSend = if (currentTok.isNotBlank()) {
+                        recomputeHash(hashName, pass, currentTok)
                     } else encodedPass
 
                     val formBuilder = FormBody.Builder()
@@ -166,12 +185,11 @@ class ZteLuaDriver : RouterDriver {
                         .add(uKey, user)
                         .add(pKey, passToSend)
 
-                    if (activeToken.isNotBlank()) formBuilder.add("Frm_Logintoken", activeToken)
+                    if (currentTok.isNotBlank()) formBuilder.add("Frm_Logintoken", currentTok)
                     if (ctx.checkToken.isNotBlank()) formBuilder.add("Frm_Loginchecktoken", ctx.checkToken)
-                    if (ctx.sessionToken.isNotBlank()) formBuilder.add("_sessionTOKEN", ctx.sessionToken)
+                    if (currentSessTok.isNotBlank()) formBuilder.add("_sessionTOKEN", currentSessTok)
                     if (uKey == "Frm_Username") formBuilder.add("frashnum", "")
 
-                    val isAjax = ep.contains("loginData")
                     val postRes = safePostWithCode(client, "$baseUrl$ep", baseUrl, formBuilder.build(), isAjax)
                     if (postRes == null) {
                         onLog("ZTE-LUA", "لا رد من $ep ($uKey/$hashName)", false)
@@ -186,11 +204,17 @@ class ZteLuaDriver : RouterDriver {
                         break
                     }
 
-                    val snippet = respText.replace(Regex("\\s+"), " ").take(120)
+                    // Always capture rotated sess_token returned by ZTE on failed POSTs!
+                    extractJsonString(respText, "sess_token")?.takeIf { it.isNotBlank() }?.let {
+                        currentSessTok = it
+                    }
+
+                    val snippet = respText.replace(Regex("\\s+"), " ").take(140)
                     onLog("ZTE-LUA", "$ep [$uKey/$hashName] HTTP $code → $snippet", false)
 
                     if (isLockedOutResponse(respText)) {
-                        return Triple(false, "تم قفل الدخول مؤقتاً من الراوتر. انتظر دقيقة ثم أعد المحاولة.", true)
+                        val secs = extractLockingSeconds(respText)
+                        return Triple(false, "تم قفل الدخول مؤقتاً من الراوتر (${secs}ث). انتظر ثم أعد المحاولة.", true)
                     }
 
                     // Check explicit success markers or confirm via protected status page
@@ -204,7 +228,7 @@ class ZteLuaDriver : RouterDriver {
                     // Stop only if router explicitly reports 1 attempt left or lockout imminent
                     val remaining = extractRemainingAttempts(respText)
                     if (remaining != null && remaining <= 1) {
-                        return Triple(false, "تبقى محاولة واحدة فقط قبل قفل الراوتر مؤقتاً — راجع كلمة المرور خلف الجهاز.", true)
+                        return Triple(false, "تبقى محاولة واحدة فقط قبل قفل الراوتر مؤقتاً — راجع كلمة المرور أو افتح السجل.", true)
                     }
 
                     // If root endpoint returned HTML without login tokens or login form, skip extra encodings on it
@@ -332,16 +356,23 @@ class ZteLuaDriver : RouterDriver {
     }
 
     private fun isLockedOutResponse(resp: String): Boolean {
+        val secs = extractLockingSeconds(resp)
+        if (secs > 0) return true
         val low = resp.lowercase()
-        val lockMatch = Regex("""lockingtime["']?\s*[:=]\s*["']?(\d+)""").find(low)
-        if (lockMatch != null) {
-            val secs = lockMatch.groupValues[1].toIntOrNull() ?: 0
-            if (secs > 0) return true
-        }
         return low.contains("locked out") ||
             low.contains("account locked") ||
             low.contains("been locked") ||
             low.contains("try again later")
+    }
+
+    private fun extractLockingSeconds(resp: String): Int {
+        val lockMatch = Regex("""lockingtime["']?\s*[:=]\s*["']?(\d+)""", RegexOption.IGNORE_CASE).find(resp)
+        return lockMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    private fun extractJsonString(body: String, key: String): String? {
+        val m = Regex("""["']${Regex.escape(key)}["']\s*:\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE).find(body)
+        return m?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
     }
 
     private fun extractRemainingAttempts(resp: String): Int? {

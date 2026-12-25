@@ -182,48 +182,119 @@ class SilentHeadlessRouterBridge(private val context: Context) {
             pollCount++
             if (pollCount > 18) {
                 cleanupAndResume(
-                    RouterOpResult.Failure("انتهت مهلة التحقق الصامت من صفحة الراوتر — تأكد من كلمة المرور أو افتح البوابة الذكية.")
+                    RouterOpResult.Failure("انتهت مهلة التحقق الصامت من صفحة الراوتر — انسخ سجل الفحص بالأسفل لمراجعة رد الراوتر.")
                 )
                 return
             }
 
-            val escapedUser = JSONObject.quote(credentials.username.ifBlank { "admin" })
+            val escapedUser = JSONObject.quote(credentials.username.trim().ifBlank { "admin" })
             val escapedPass = JSONObject.quote(credentials.password)
             val probeJs = """
                 (function() {
-                  var bodyTxt = (document.body ? document.body.innerText : '').toLowerCase();
-                  var hasLogout = !!document.querySelector('a[id*="logout" i], input[id*="logout" i], button[id*="logout" i], #logout, #btnLogout, [onclick*="logout" i]');
-                  var hasDevInfo = bodyTxt.indexOf('device information') >= 0 || bodyTxt.indexOf('software version') >= 0 || bodyTxt.indexOf('hardware version') >= 0 || bodyTxt.indexOf('dsl status') >= 0;
-                  var pwdField = document.querySelector('input[type="password"], input[name*="password" i], input[id*="password" i], #Frm_Password');
-                  var userField = document.querySelector('#Frm_Username, input[name*="username" i], input[id*="username" i], input[name*="user" i], input[type="text"]');
-                  var errDetected = bodyTxt.indexOf('wrong password') >= 0 || bodyTxt.indexOf('incorrect') >= 0 || bodyTxt.indexOf('password is wrong') >= 0 || (bodyTxt.indexOf('error') >= 0 && bodyTxt.indexOf('login') >= 0) || bodyTxt.indexOf('three times') >= 0 || bodyTxt.indexOf('account locked') >= 0 || bodyTxt.indexOf('is locked') >= 0 || bodyTxt.indexOf('locked out') >= 0;
+                  function isVisible(el) {
+                    if (!el) return false;
+                    if (el.type === 'hidden' || el.disabled) return false;
+                    var st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return false;
+                    var r = el.getBoundingClientRect();
+                    return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+                  }
+                  function findVisible(doc, selectors) {
+                    for (var i = 0; i < selectors.length; i++) {
+                      var list = doc.querySelectorAll(selectors[i]);
+                      for (var j = 0; j < list.length; j++) {
+                        if (isVisible(list[j])) return list[j];
+                      }
+                    }
+                    return null;
+                  }
+                  function setNativeValue(el, val) {
+                    try {
+                      el.focus();
+                      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                      if (setter) setter.call(el, val); else el.value = val;
+                    } catch(e) {
+                      el.value = val;
+                    }
+                    ['input', 'keydown', 'keyup', 'change', 'blur'].forEach(function(evt) {
+                      try { el.dispatchEvent(new Event(evt, {bubbles: true})); } catch(e) {}
+                    });
+                  }
+                  function collectVisibleErrorText(doc) {
+                    var errEls = doc.querySelectorAll('[id*="err" i], [class*="err" i], [id*="tip" i], [class*="alert" i], [id*="msg" i], .login_error, #login_error, #LoginId_err');
+                    var msgs = [];
+                    for (var i = 0; i < errEls.length; i++) {
+                      var el = errEls[i];
+                      if (!isVisible(el)) continue;
+                      var t = (el.innerText || '').trim();
+                      if (t.length >= 4 && t.length <= 160) msgs.push(t);
+                    }
+                    return msgs.join(' | ');
+                  }
 
-                  if (hasLogout || hasDevInfo || (!pwdField && bodyTxt.length > 120 && bodyTxt.indexOf('login') < 0)) {
+                  var docs = [document];
+                  document.querySelectorAll('iframe,frame').forEach(function(f){
+                    try {
+                      var cd = f.contentDocument || f.contentWindow.document;
+                      if (cd) docs.push(cd);
+                    } catch(e) {}
+                  });
+
+                  var targetDoc = document;
+                  var pwdField = null;
+                  var userField = null;
+                  for (var d = 0; d < docs.length; d++) {
+                    var p = findVisible(docs[d], ['#Frm_Password', '#txt_Password', 'input[name="Password"]', 'input[name="Frm_Password"]', 'input[type="password"]']);
+                    if (p) {
+                      targetDoc = docs[d];
+                      pwdField = p;
+                      userField = findVisible(docs[d], ['#Frm_Username', '#txt_Username', 'input[name="Username"]', 'input[name="Frm_Username"]', 'input[name*="user" i]', 'input[type="text"]']);
+                      break;
+                    }
+                  }
+
+                  var bodyTxt = (targetDoc.body ? targetDoc.body.innerText : '').toLowerCase();
+                  var hasLogout = !!targetDoc.querySelector('a[id*="logout" i], input[id*="logout" i], button[id*="logout" i], #logout, #btnLogout, [onclick*="logout" i]');
+                  var hasDevInfo = bodyTxt.indexOf('device information') >= 0 || bodyTxt.indexOf('software version') >= 0 || bodyTxt.indexOf('hardware version') >= 0 || bodyTxt.indexOf('dsl status') >= 0;
+
+                  if (hasLogout || hasDevInfo || (!pwdField && bodyTxt.length > 120 && bodyTxt.indexOf('login') < 0 && bodyTxt.indexOf('password') < 0)) {
                     return 'AUTHENTICATED';
                   }
+
                   if (${if (!loginSubmitted) "true" else "false"} && pwdField) {
-                    if (userField) {
-                      userField.value = $escapedUser;
-                      userField.dispatchEvent(new Event('input', {bubbles:true}));
-                      userField.dispatchEvent(new Event('change', {bubbles:true}));
-                    }
-                    pwdField.value = $escapedPass;
-                    pwdField.dispatchEvent(new Event('input', {bubbles:true}));
-                    pwdField.dispatchEvent(new Event('change', {bubbles:true}));
-                    var btn = document.querySelector('#LoginId, #loginbutton, #btnLogin, input[name="Login"], button[type="submit"], input[type="submit"], button[id*="login" i], input[id*="login" i]');
+                    window.__RL_ERR_BEFORE__ = collectVisibleErrorText(targetDoc);
+                    if (userField) setNativeValue(userField, $escapedUser);
+                    setNativeValue(pwdField, $escapedPass);
+
+                    var btn = findVisible(targetDoc, ['#LoginId', '#loginbutton', '#btnLogin', 'input[name="Login"]', 'button[type="submit"]', 'input[type="submit"]', 'button[id*="login" i]', 'input[id*="login" i]', 'a[id*="login" i]']);
+                    var info = 'u=' + (userField ? (userField.id || userField.name || 'text') : 'none') +
+                               ',p=' + (pwdField.id || pwdField.name || 'pwd') +
+                               ',b=' + (btn ? (btn.id || btn.tagName) : 'fn');
                     if (btn) {
                       btn.click();
-                    } else if (typeof window.dosubmit === 'function') {
-                      window.dosubmit();
-                    } else if (typeof window.Login === 'function') {
-                      window.Login();
+                    } else if (targetDoc.defaultView && typeof targetDoc.defaultView.dosubmit === 'function') {
+                      targetDoc.defaultView.dosubmit();
+                    } else if (targetDoc.defaultView && typeof targetDoc.defaultView.Login === 'function') {
+                      targetDoc.defaultView.Login();
                     } else if (pwdField.form) {
                       pwdField.form.submit();
+                    } else {
+                      return 'NO_BTN:' + info;
                     }
-                    return 'SUBMITTED';
+                    return 'SUBMITTED:' + info;
                   }
-                  if (${if (loginSubmitted) "true" else "false"} && errDetected) {
-                    return 'REJECTED:' + bodyTxt.slice(0, 140);
+
+                  if (${if (loginSubmitted) "true" else "false"}) {
+                    var errNow = collectVisibleErrorText(targetDoc);
+                    var before = window.__RL_ERR_BEFORE__ || '';
+                    if (errNow && errNow !== before) {
+                      var low = errNow.toLowerCase();
+                      var isRealAuthErr = low.indexOf('incorrect') >= 0 || low.indexOf('wrong password') >= 0 || low.indexOf('password is wrong') >= 0 || low.indexOf('invalid') >= 0 || low.indexOf('locked') >= 0 || low.indexOf('three times') >= 0 || low.indexOf('err_user') >= 0;
+                      if (isRealAuthErr) {
+                        return 'REJECTED:' + errNow.slice(0, 160);
+                      }
+                      return 'ERR_OTHER:' + errNow.slice(0, 160);
+                    }
                   }
                   return 'WAITING';
                 })();
@@ -233,21 +304,34 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                 val state = unquoteJsString(raw)
                 when {
                     state == "AUTHENTICATED" -> extractDataInsideAuthenticatedSession(wv)
-                    state == "SUBMITTED" -> {
+                    state.startsWith("SUBMITTED:") -> {
                         loginSubmitted = true
-                        log(onLog, "تم ملء بيانات الدخول وتشغيل زر الدخول داخل صفحة الراوتر الحقيقية...", LogSeverity.TRYING)
-                        mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 1200)
+                        val detail = state.removePrefix("SUBMITTED:")
+                        log(onLog, "تم ملء الحقول المرئية وإرسال الدخول ($detail)...", LogSeverity.TRYING)
+                        mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 1500)
+                    }
+                    state.startsWith("NO_BTN:") -> {
+                        cleanupAndResume(
+                            RouterOpResult.Failure("لم يُعثر على زر الدخول داخل صفحة الراوتر (${state.removePrefix("NO_BTN:")}).")
+                        )
                     }
                     state.startsWith("REJECTED:") -> {
-                        val reason = state.removePrefix("REJECTED:")
-                        val locked = reason.contains("locked") || reason.contains("three")
+                        val routerMsg = state.removePrefix("REJECTED:")
+                        val low = routerMsg.lowercase()
+                        val locked = low.contains("locked") || low.contains("three times")
+                        log(onLog, "رد خطأ ظاهر من الراوتر: $routerMsg", LogSeverity.ERROR)
                         cleanupAndResume(
                             RouterOpResult.Failure(
-                                if (locked) "الراوتر مقفل مؤقتاً بسبب محاولات خاطئة متكررة — انتظر دقيقة وحاول مجدداً."
-                                else "رفض الراوتر كلمة المرور — تأكد من مطابقة الأحرف الكبيرة/الصغيرة خلف الراوتر.",
-                                authRejected = true
+                                if (locked) "الراوتر مقفل مؤقتاً بسبب محاولات متكررة — انتظر دقيقة وحاول مجدداً.\nرد الراوتر: $routerMsg"
+                                else "رد الراوتر برفض الدخول: \"$routerMsg\"\nتأكد من الحقول أو شارك سجل الفحص بالأسفل.",
+                                authRejected = locked
                             )
                         )
+                    }
+                    state.startsWith("ERR_OTHER:") -> {
+                        val msg = state.removePrefix("ERR_OTHER:")
+                        log(onLog, "رسالة من صفحة الراوتر: $msg", LogSeverity.WARNING)
+                        mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 1000)
                     }
                     else -> mainHandler.postDelayed({ checkAuthStateAndSubmit(wv) }, 900)
                 }
@@ -256,17 +340,19 @@ class SilentHeadlessRouterBridge(private val context: Context) {
 
         timeoutRunnable = Runnable {
             cleanupAndResume(
-                RouterOpResult.Failure("انتهت مهلة محرك الدخول الصامت. يمكنك التحقق من كلمة المرور أو فتح البوابة الذكية.")
+                RouterOpResult.Failure("انتهت مهلة محرك الدخول الصامت — انسخ سجل الفحص بالأسفل لمراجعة رد الراوتر الدقيق.")
             )
         }
-        mainHandler.postDelayed(timeoutRunnable!!, 22_000L)
+        mainHandler.postDelayed(timeoutRunnable!!, 24_000L)
 
         mainHandler.post {
             try {
                 log(onLog, "تشغيل محرك الدخول الصامت عبر جافاسكربت الراوتر ($cleanBase)...", LogSeverity.TRYING)
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setCookie(cleanBase, "_TESTCOOKIESUPPORT=1; Path=/")
                 val wv = WebView(context).apply {
-                    CookieManager.getInstance().setAcceptCookie(true)
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    cm.setAcceptThirdPartyCookies(this, true)
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
@@ -277,7 +363,7 @@ class SilentHeadlessRouterBridge(private val context: Context) {
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if (view != null && !finished) {
-                                mainHandler.postDelayed({ checkAuthStateAndSubmit(view) }, 650)
+                                mainHandler.postDelayed({ checkAuthStateAndSubmit(view) }, 750)
                             }
                         }
 
