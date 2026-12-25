@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Required because Egyptian ADSL/VDSL routers (ZTE H188A, H168N, Huawei DG8045, HG630, etc.)
+         serve their local admin panels over plain HTTP (192.168.1.1) or self-signed HTTPS. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

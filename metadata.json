@@ -1,0 +1,6 @@
+{
+  "name": "راوتر لينك",
+  "description": "مدير راوتر متكامل متوافق مع أجهزة WE وVodafone وOrange وe& في مصر (H188A وH168N وDG8045 وHG630 وأجهزة ADSL/VDSL القديمة والحديثة)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

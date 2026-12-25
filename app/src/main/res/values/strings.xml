@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">راوتر لينك</string>
+    <string name="nav_connect">الاتصال</string>
+    <string name="nav_dashboard">الرئيسية</string>
+    <string name="nav_dsl">الخط</string>
+    <string name="nav_devices">الأجهزة</string>
+    <string name="nav_wifi">الواي فاي</string>
+    <string name="action_connect">اتصال تلقائي ذكي</string>
+    <string name="action_preview_h188a">معاينة تجريبية (H188A)</string>
+    <string name="action_open_portal">فتح صفحة الراوتر الذكية</string>
+    <string name="action_refresh">تحديث البيانات</string>
+    <string name="action_reboot">إعادة تشغيل الراوتر</string>
+    <string name="action_reconnect_dsl">تنشيط الخط</string>
+    <string name="action_disconnect">قطع الاتصال</string>
+    <string name="badge_demo_mode">وضع المعاينة التجريبية</string>
+    <string name="badge_live_mode">متصل فعلياً</string>
+</resources>
